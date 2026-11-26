@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## Version 3.3.1
 
 - `DataEngine` reports an update written to an index other than the document's
   partition index. When the partition field of a stored document changes (a quality
