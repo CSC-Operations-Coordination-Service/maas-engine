@@ -1,5 +1,15 @@
 # Changelog
 
+## Version 3.3.1
+
+- `DataEngine` reports an update written to an index other than the document's
+  partition index. When the partition field of a stored document changes (a quality
+  disclaimer revised in a later month than its first version), the update stays in
+  the index of the first version: the bulk result named that index, `report()` had
+  registered the partition index, and the report was dropped with a debug line only.
+  `report()` now registers both, and the report's `document_indices` names the index
+  the bulk wrote to, so the next engine reads the document where it is.
+
 ## Version 3.3.0
 
 - Engine configurations in OpenSearch (see [docs/engine-config.md](docs/engine-config.md)):
