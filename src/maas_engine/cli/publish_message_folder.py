@@ -5,13 +5,16 @@ Utility to publish messages from a folder containing payload
 import json
 import os
 import pathlib
+import socket
 import sys
 import time
 import uuid
 
 import kombu
+from maas_model import telemetry
 
 import maas_engine.cli.args as engine_args
+from maas_engine.consumer.telemetry import setup_telemetry
 
 
 def process_message(path: pathlib.Path, ack: bool, body: str, message: kombu.Message):
@@ -45,6 +48,12 @@ def publish_message_folder_main(args: list[str]):
 
     args = parser.parse_args(args)
 
+    # Replays usually run by `docker exec` in an engine container, whose
+    # MAAS_INSTANCE_ID is the live engine's: give the replay its own instance so
+    # that its cumulative series do not collide with the engine's.
+    parent_instance = os.environ.get("MAAS_INSTANCE_ID") or socket.gethostname()
+    setup_telemetry(args, instance_id=f"{parent_instance}-replay-{os.getpid()}")
+
     url = engine_args.get_amqp_credentials_url(args)
 
     dir_path = pathlib.Path(args.folder)
@@ -56,25 +65,33 @@ def publish_message_folder_main(args: list[str]):
 
         for payload_path in dir_path.glob("*.json"):
             with open(payload_path, encoding="utf-8") as fp:
-                producer.publish(
-                    fp.read(),
-                    content_type="application/json",
-                    exchange=exchange.name,
-                    routing_key=args.routing_key,
-                    delivery_mode="persistent",
-                    mandatory=True,
-                    priority=5,
-                    retry=True,
-                    retry_policy={
-                        "interval_start": 0,  # First retry immediately,
-                        "interval_step": 2,  # then increase by 2s for every retry.
-                        "interval_max": 30,  # but don't exceed 30s between retries.
-                        "max_retries": args.amqp_retries,  # give up after X tries.
-                    },
-                )
+                with telemetry.amqp.publish_span(
+                    exchange.name,
+                    args.routing_key,
+                    attributes={"maas.replay": True},
+                    headers={"maas.replay": "true"},
+                ) as headers:
+                    producer.publish(
+                        fp.read(),
+                        content_type="application/json",
+                        exchange=exchange.name,
+                        routing_key=args.routing_key,
+                        delivery_mode="persistent",
+                        mandatory=True,
+                        priority=5,
+                        headers=headers,
+                        retry=True,
+                        retry_policy={
+                            "interval_start": 0,  # First retry immediately,
+                            "interval_step": 2,  # then increase by 2s per retry.
+                            "interval_max": 30,  # but don't exceed 30s between.
+                            "max_retries": args.amqp_retries,  # give up after X.
+                        },
+                    )
                 print(".", end="")
                 sys.stdout.flush()
 
+    telemetry.shutdown()
     print("Done")
 
 

@@ -5,6 +5,7 @@ import json
 import logging
 import signal
 import sys
+from time import perf_counter
 from typing import Any, Dict, List, Optional
 
 from opensearchpy import OpenSearch
@@ -16,10 +17,12 @@ from opensearchpy.exceptions import OpenSearchException, ImproperlyConfigured
 import kombu
 
 import maas_model
+from maas_model.telemetry import activity, amqp, metrics, span, topology
 
 from maas_engine.cli.log import setup_logging
 import maas_engine.cli.args as engine_args
 import maas_engine.exceptions
+from maas_engine.consumer import telemetry
 from maas_engine.consumer.consumer_mixin import MaasConsumerMixin
 from maas_engine.consumer.amqp_settings import AMQPSettings
 from maas_engine.config.runtime import EXIT_CONFIG_CHANGED, ConfigRuntime
@@ -169,109 +172,122 @@ class MaasEngineConsumer(MaasConsumerMixin):
 
         routing_key = message.delivery_info["routing_key"]
 
-        if not isinstance(body, dict):
-            self.logger.error("MSG body is not a dictionnary: rejecting '%s'", body)
-            message.reject()
-            return
+        with amqp.consume_span(
+            message,
+            queue=telemetry.queue_name(self.amqp_settings, exchange_name, routing_key),
+            body=body,
+        ) as scope:
+            if not isinstance(body, dict):
+                self.logger.error("MSG body is not a dictionnary: rejecting '%s'", body)
+                scope.outcome("reject", "invalid_body")
+                message.reject()
+                return
 
-        # CRIT
-        message_id = body.get("message_id", "noid")
-
-        self.logger.info(
-            "MSG %s RECEIVED FROM %s/%s ancestors: %s pipeline: %s",
-            message_id,
-            exchange_name,
-            routing_key,
-            body.get("ancestor_ids", "N/A"),
-            body.get("pipeline", "N/A"),
-        )
-
-        if self.should_stop:
-            self.logger.info("MaasEngine is exiting: not consuming anymore.")
-            return
-
-        # pylint: disable=W0718
-        # catching any error is justified by the design of the on_start_message() method
-        # that shall absolutely succeed before doing anything, otherwise requeue.
-        try:
-            self.on_start_message(body, message)
-        except Exception as error:
-            self.logger.exception(error)
-            message.requeue()
-            return
-        # pylint: enable=W0718
-
-        try:
-            # setup db
-
-            # execute pipeline to get reports
-            reports = self._execute_engines(routing_key, body)
-
-        except maas_engine.exceptions.HandleMessageException as hme:
-            self.logger.warning(
-                "MSG %s REQUEUE due to previous error: %s", message_id, hme
-            )
-            # requeue the whole message on expected error like conflicts
-            message.requeue()
-
-        except (OpenSearchException, ImproperlyConfigured) as es_error:
-            self.logger.error(
-                "MSG %s REQUEUE due to opensearch error: %s with payload %s",
-                message_id,
-                es_error,
-                body,
-            )
-            # requeue the whole message
-            message.requeue()
-
-        except maas_engine.exceptions.CannotProcessMessageException as cpme:
-            # deliberately separate from except Exception block
-            self.logger.exception(
-                "MSG %s NORMAL_REJECTION due to previous error: %s with payload %s",
-                message_id,
-                cpme,
-                body,
-            )
-            message.reject()
-
-        except Exception as exception:  # pylint: disable=W0703
-            self.logger.exception(
-                "MSG %s ABNORMAL_REJECTION due to previous error: %s with payload %s",
-                message_id,
-                exception,
-                body,
-            )
-            message.reject()
-
-        else:
-            pipeline = body.get("pipeline", []) + self.current_pipeline
-            # send reports before ACK
-            if reports:
-                # generate the list of indentifiers of ancestor messages
-                ancestor_ids = body.get("ancestor_ids", []) + [body["message_id"]]
-
-                self.notify_reports(
-                    self.amqp_settings.exchanges["etl-exchange"],
-                    reports,
-                    message.properties.get(
-                        "priority", round(self.args.amqp_max_priority / 2)
-                    ),
-                    ancestor_ids=ancestor_ids,
-                    pipeline=pipeline,
-                    force=body.get("force", True),
-                )
+            # CRIT
+            message_id = body.get("message_id", "noid")
 
             self.logger.info(
-                "MSG %s ACK %s Completed pipeline: %s",
+                "MSG %s RECEIVED FROM %s/%s ancestors: %s pipeline: %s",
                 message_id,
+                exchange_name,
                 routing_key,
-                pipeline,
+                body.get("ancestor_ids", "N/A"),
+                body.get("pipeline", "N/A"),
             )
 
-            message.ack()
+            if self.should_stop:
+                self.logger.info("MaasEngine is exiting: not consuming anymore.")
+                scope.outcome("requeue", "stopping")
+                return
 
-        finally:
-            self.on_end_message(body, message)
+            # pylint: disable=W0718
+            # catching any error is justified by the design of the on_start_message() method
+            # that shall absolutely succeed before doing anything, otherwise requeue.
+            try:
+                self.on_start_message(body, message)
+            except Exception as error:
+                self.logger.exception(error)
+                scope.outcome("requeue", "start_failed")
+                message.requeue()
+                return
+            # pylint: enable=W0718
+
+            try:
+                # setup db
+
+                # execute pipeline to get reports
+                reports = self._execute_engines(routing_key, body)
+
+            except maas_engine.exceptions.HandleMessageException as hme:
+                self.logger.warning(
+                    "MSG %s REQUEUE due to previous error: %s", message_id, hme
+                )
+                # requeue the whole message on expected error like conflicts
+                scope.outcome("requeue", "retryable")
+                message.requeue()
+
+            except (OpenSearchException, ImproperlyConfigured) as es_error:
+                self.logger.error(
+                    "MSG %s REQUEUE due to opensearch error: %s with payload %s",
+                    message_id,
+                    es_error,
+                    body,
+                )
+                # requeue the whole message
+                scope.outcome("requeue", "opensearch")
+                message.requeue()
+
+            except maas_engine.exceptions.CannotProcessMessageException as cpme:
+                # deliberately separate from except Exception block
+                self.logger.exception(
+                    "MSG %s NORMAL_REJECTION due to previous error: %s with payload %s",
+                    message_id,
+                    cpme,
+                    body,
+                )
+                scope.outcome("reject", "normal")
+                message.reject()
+
+            except Exception as exception:  # pylint: disable=W0703
+                self.logger.exception(
+                    "MSG %s ABNORMAL_REJECTION due to previous error: %s with payload %s",
+                    message_id,
+                    exception,
+                    body,
+                )
+                scope.outcome("reject", "abnormal")
+                message.reject()
+
+            else:
+                pipeline = body.get("pipeline", []) + self.current_pipeline
+                # send reports before ACK
+                if reports:
+                    # generate the list of indentifiers of ancestor messages
+                    ancestor_ids = body.get("ancestor_ids", []) + [body["message_id"]]
+
+                    self.notify_reports(
+                        self.amqp_settings.exchanges["etl-exchange"],
+                        reports,
+                        message.properties.get(
+                            "priority", round(self.args.amqp_max_priority / 2)
+                        ),
+                        ancestor_ids=ancestor_ids,
+                        pipeline=pipeline,
+                        force=body.get("force", True),
+                    )
+
+                self.logger.info(
+                    "MSG %s ACK %s Completed pipeline: %s",
+                    message_id,
+                    routing_key,
+                    pipeline,
+                )
+
+                scope.outcome("ack", "normal")
+                message.ack()
+
+            finally:
+                self.on_end_message(body, message)
 
     def on_start_message(self, body: Dict[str, Any], message: kombu.Message) -> None:
         """
@@ -282,15 +298,16 @@ class MaasEngineConsumer(MaasConsumerMixin):
             message (kombu.Message): message
         """
 
-        self.logger.debug("on_start_message: create connection to opensearch")
-        self.db_connection = db_connections.create_connection(
-            hosts=[self.args.es_url],
-            retry_on_timeout=True,
-            max_retries=self.args.es_retries,
-            timeout=self.args.es_timeout,
-            verify_certs=not self.args.es_ignore_certs_verification,
-            ssl_show_warn=not self.args.es_ignore_certs_verification,
-        )
+        with span("opensearch.connect"):
+            self.logger.debug("on_start_message: create connection to opensearch")
+            self.db_connection = db_connections.create_connection(
+                hosts=[self.args.es_url],
+                retry_on_timeout=True,
+                max_retries=self.args.es_retries,
+                timeout=self.args.es_timeout,
+                verify_certs=not self.args.es_ignore_certs_verification,
+                ssl_show_warn=not self.args.es_ignore_certs_verification,
+            )
 
     def on_end_message(self, body: Dict[str, Any], message: kombu.Message) -> None:
         """
@@ -359,11 +376,59 @@ class MaasEngineConsumer(MaasConsumerMixin):
             # allow partial run by configuration
             # better break and reject for safety ?
 
-            responses: List[EngineReport] = [
-                report
-                for report in engine.run(routing_key, engine.payload)
-                if engine.send_reports
-            ]
+            started = perf_counter()
+            outcome = "error"
+            try:
+                with span(
+                    f"engine.run {engine.ENGINE_ID}",
+                    attributes={
+                        "maas.engine.id": engine.ENGINE_ID,
+                        "maas.engine.class": type(engine).__name__,
+                        "maas.documents.input": len(body.get("document_ids") or []),
+                    },
+                ) as run_span, activity("engine", engine.ENGINE_ID):
+                    responses: List[EngineReport] = [
+                        report
+                        for report in engine.run(routing_key, engine.payload)
+                        if engine.send_reports
+                    ]
+                    run_span.set_attribute("maas.reports.count", len(responses))
+                outcome = "ok"
+            finally:
+                metrics.ENGINE_RUN_DURATION.record(
+                    perf_counter() - started,
+                    {
+                        "node": engine.ENGINE_ID,
+                        "routing_key": routing_key,
+                        "outcome": outcome,
+                    },
+                )
+
+            # count what each engine reports, before the merge changes the reports
+            for report in responses:
+                # the exchange report_exchange() publishes on, without its warning
+                report_exchange = (
+                    report.exchange
+                    if report.exchange in self.amqp_settings.exchanges
+                    else "etl-exchange"
+                )
+                metrics.ENGINE_REPORTS_DOCUMENTS.add(
+                    len(report.data_ids),
+                    {
+                        "node": engine.ENGINE_ID,
+                        "exchange": report_exchange,
+                        "routing_key": report.action,
+                    },
+                )
+                topology.declare_route(
+                    direction="out",
+                    node_type="engine",
+                    node=engine.ENGINE_ID,
+                    exchange=report_exchange,
+                    routing_key=report.action,
+                    document_class=report.document_class,
+                    source="observed",
+                )
 
             self.current_pipeline.append(engine.ENGINE_ID)
 
@@ -386,6 +451,15 @@ class MaasEngineConsumer(MaasConsumerMixin):
         See : https://docs.celeryproject.org/projects/kombu/en/v5.1.0/reference/kombu.html#message-producer
         """
         self.logger.error("***** %s : %s", routing_key, str(exception))
+        amqp.returned(
+            exchange,
+            routing_key,
+            (
+                "NO_ROUTE"
+                if getattr(exception, "args", (None, None))[1:2] == ("NO_ROUTE",)
+                else "other"
+            ),
+        )
 
     def report_exchange(
         self, report: EngineReport, default: kombu.Exchange
@@ -480,22 +554,33 @@ class MaasEngineConsumer(MaasConsumerMixin):
         if pipeline:
             msg.pipeline = pipeline
 
-        self.producer.publish(
-            json.dumps(msg.to_dict()),
-            content_type="application/json",
-            exchange=exchange.name,
-            routing_key=report.action,
-            delivery_mode="persistent",
-            mandatory=True,
-            priority=priority,
-            retry=True,
-            retry_policy={
-                "interval_start": 0,  # First retry immediately,
-                "interval_step": 2,  # then increase by 2s for every retry.
-                "interval_max": 30,  # but don't exceed 30s between retries.
-                "max_retries": self.args.amqp_retries,  # give up after X tries.
-            },
-        )
+        body = json.dumps(msg.to_dict())
+
+        with amqp.publish_span(
+            exchange.name,
+            report.action,
+            message_id=msg.message_id,
+            document_count=len(report.data_ids),
+            document_class=report.document_class,
+            body_size=len(body),
+        ) as headers:
+            self.producer.publish(
+                body,
+                content_type="application/json",
+                exchange=exchange.name,
+                routing_key=report.action,
+                delivery_mode="persistent",
+                mandatory=True,
+                priority=priority,
+                retry=True,
+                retry_policy={
+                    "interval_start": 0,  # First retry immediately,
+                    "interval_step": 2,  # then increase by 2s for every retry.
+                    "interval_max": 30,  # but don't exceed 30s between retries.
+                    "max_retries": self.args.amqp_retries,  # give up after X tries.
+                },
+                headers=headers,
+            )
 
     def exit_gracefully(self, signum, frame):
         """
@@ -529,6 +614,8 @@ class MaasEngineConsumer(MaasConsumerMixin):
 
         setup_logging(loglevel=namespace.loglevel)
 
+        telemetry.setup_telemetry(namespace)
+
         # dump some system info
         logging.info("Starting maas-engine %s", maas_engine.__version__)
 
@@ -545,8 +632,13 @@ class MaasEngineConsumer(MaasConsumerMixin):
         # setup resources
         consumer.setup()
 
+        telemetry.declare_topology(consumer.amqp_settings)
+
         # run the listening loop
-        consumer.run()
+        try:
+            consumer.run()
+        finally:
+            telemetry.shutdown()
 
         if consumer.exit_code:
             sys.exit(consumer.exit_code)

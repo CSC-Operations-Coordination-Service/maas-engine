@@ -13,6 +13,8 @@ from maas_engine.cli.args import (
     get_amqp_credentials_url,
     get_es_credentials_url,
 )
+from maas_engine.consumer import telemetry as engine_telemetry
+from maas_engine.consumer.amqp_settings import AMQPSettings
 from maas_engine.consumer.engine_consumer import MaasEngineConsumer
 from maas_engine.update import migration
 from maas_engine.update.migration import MaasMigrator, migration_main
@@ -224,11 +226,26 @@ def test_consumer_connects_with_the_vault_connections(vault_env):
     vault_env.setenv("ES_VAULT_PATH", "maas/cds/opensearch")
     vault_env.setenv("AMQP_VAULT_PATH", "maas/cds/amqp")
     started = []
-    vault_env.setattr(MaasEngineConsumer, "setup", lambda self: started.append(self))
+
+    def fake_setup(self):
+        self.amqp_settings = AMQPSettings(AMQP_URL)
+        started.append(self)
+
+    vault_env.setattr(MaasEngineConsumer, "setup", fake_setup)
     vault_env.setattr(MaasEngineConsumer, "run", lambda self: None)
+    # main() would configure real OTLP exporters when the test env enables telemetry
+    vault_env.delenv("MAAS_TELEMETRY", raising=False)
+    enabled = []
+    setup_telemetry = engine_telemetry.setup_telemetry
+    vault_env.setattr(
+        engine_telemetry,
+        "setup_telemetry",
+        lambda args: enabled.append(setup_telemetry(args)) or enabled[-1],
+    )
 
     MaasEngineConsumer.main([])
 
+    assert enabled == [False]
     assert started[0].args.es_url == ES_URL
     assert started[0].args.amqp_url == AMQP_URL
 
